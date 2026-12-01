@@ -1,0 +1,72 @@
+INSERT INTO Airport (iata_id, name, country, state) VALUES
+('ORD','Chicago O''Hare International Airport','USA','Illinois'),
+('JFK','John F. Kennedy International Airport','USA','New York'),
+('MIA','Miami International Airport','USA','Florida'),
+('ATL','Hartsfield-Jackson Atlanta International Airport','USA','Georgia'),
+('DFW','Dallas Fort Worth International Airport','USA','Texas'),
+('LAX','Los Angeles International Airport','USA','California'),
+('UIO','Mariscal Sucre International Airport','Ecuador',NULL)
+ON CONFLICT (iata_id) DO NOTHING;
+
+INSERT INTO Airline (airline_code, name, country_origin) VALUES
+('AA','American Airlines','USA'),
+('DL','Delta Air Lines','USA'),
+('UA','United Airlines','USA'),
+('LA','LATAM Airlines','Chile')
+ON CONFLICT (airline_code) DO NOTHING;
+
+INSERT INTO Customer (email_address, name, home_airport) VALUES
+('test.alex@example.com','Alex Rivera','ORD'),
+('test.sam@example.com','Sam Taylor','JFK'),
+('test.jordan@example.com','Jordan Lee','MIA')
+ON CONFLICT (email_address) DO NOTHING;
+
+INSERT INTO Customer_Payment_Address (email_address, payment_address) VALUES
+('test.alex@example.com','100 Test Street, Chicago, IL 60601'),
+('test.alex@example.com','200 Demo Avenue, Chicago, IL 60616'),
+('test.sam@example.com','300 Sample Road, New York, NY 10001'),
+('test.jordan@example.com','400 Example Lane, Miami, FL 33101')
+ON CONFLICT (email_address, payment_address) DO NOTHING;
+
+-- Credit_Card uses GENERATED ALWAYS AS IDENTITY: do not supply card_id.
+-- The schema stores card references, not real card numbers.
+INSERT INTO Credit_Card (email_address, payment_address)
+SELECT v.email_address, v.payment_address
+FROM (VALUES
+ ('test.alex@example.com','100 Test Street, Chicago, IL 60601'),
+ ('test.alex@example.com','200 Demo Avenue, Chicago, IL 60616'),
+ ('test.sam@example.com','300 Sample Road, New York, NY 10001'),
+ ('test.jordan@example.com','400 Example Lane, Miami, FL 33101')
+) AS v(email_address, payment_address)
+WHERE NOT EXISTS (
+ SELECT 1 FROM Credit_Card c
+ WHERE c.email_address=v.email_address AND c.payment_address=v.payment_address
+);
+
+INSERT INTO Flight
+(airline_code,flight_number,flight_date,departure_airport,destination_airport,
+ departure_time,arrival_time,first_capacity,economy_capacity,economy_price,first_price)
+VALUES
+-- Dec 15 outbound ORD -> JFK: direct vs connections via ATL or DFW
+('AA',9101,'2026-12-15','ORD','JFK','2026-12-15 08:00','2026-12-15 11:20',3,8,180,480),
+('DL',9102,'2026-12-15','ORD','ATL','2026-12-15 06:30','2026-12-15 09:20',3,8,95,290),
+('DL',9103,'2026-12-15','ATL','JFK','2026-12-15 10:40','2026-12-15 13:00',2,7,100,310),
+('AA',9104,'2026-12-15','ORD','DFW','2026-12-15 07:00','2026-12-15 09:25',2,6,110,330),
+('AA',9105,'2026-12-15','DFW','JFK','2026-12-15 11:00','2026-12-15 15:00',2,6,120,350),
+-- Dec 15 ORD -> MIA: direct and connection via ATL
+('UA',9106,'2026-12-15','ORD','MIA','2026-12-15 09:00','2026-12-15 13:05',2,5,220,570),
+('DL',9107,'2026-12-15','ATL','MIA','2026-12-15 10:30','2026-12-15 12:30',2,5,105,300),
+-- Dec 20 return JFK -> ORD: direct and connection via ATL
+('AA',9108,'2026-12-20','JFK','ORD','2026-12-20 16:00','2026-12-20 17:50',2,8,190,500),
+('DL',9109,'2026-12-20','JFK','ATL','2026-12-20 08:00','2026-12-20 10:25',2,6,90,270),
+('DL',9110,'2026-12-20','ATL','ORD','2026-12-20 12:00','2026-12-20 13:55',2,6,100,300),
+-- Dec 20 MIA -> ORD return
+('UA',9111,'2026-12-20','MIA','ORD','2026-12-20 15:00','2026-12-20 17:15',2,5,210,540),
+-- A direct ORD -> JFK flight with no seats in either class (fully booked via fixtures below)
+('UA',9112,'2026-12-15','ORD','JFK','2026-12-15 12:00','2026-12-15 15:20',1,1,50,150),
+-- A direct flight with no Economy seats, but First class still available
+('UA',9113,'2026-12-15','ORD','JFK','2026-12-15 14:00','2026-12-15 17:15',2,1,130,390),
+-- An itinerary where only the first leg has First class availability
+('UA',9114,'2026-12-15','ORD','LAX','2026-12-15 07:00','2026-12-15 09:30',1,4,180,480),
+('UA',9115,'2026-12-15','LAX','MIA','2026-12-15 11:00','2026-12-15 19:00',0,4,200,530)
+ON CONFLICT (airline_code,flight_number,flight_date) DO NOTHING;
