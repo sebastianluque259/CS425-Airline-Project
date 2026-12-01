@@ -1,13 +1,15 @@
 import os
+import sys
+
 import psycopg2
-from psycopg2 import OperationalError
 from dotenv import load_dotenv
-from prettytable import PrettyTable
-import getpass
 
 from customer_payments import (
     register_customer,
     get_customer,
+    update_customer_name,
+    update_customer_home_airport,
+    update_customer_email,
     add_payment_address,
     list_payment_addresses,
     update_payment_address,
@@ -18,397 +20,340 @@ from customer_payments import (
     delete_credit_card,
 )
 
-
-# Step 2: Load environment variables
-load_dotenv()
-
-print("Database Configuration:")
-print(f"Database: {os.environ.get('PGDATABASE')}")
-print(f"Host: {os.environ.get('PGHOST')}")
-print(f"Port: {os.environ.get('PGPORT')}")
-print(f"User: {os.environ.get('PGUSER')}")
-
-print(
-    f"Password: "
-    f"{'Set' if os.environ.get('PGPASSWORD') else 'Not set'}"
-)
+from flight_bookings import flight_menu
 
 
-# Step 3: Build connection parameters
-conn_params = {
-    "dbname": os.environ.get("PGDATABASE"),
-    "user": os.environ.get("PGUSER"),
-    "password": os.environ.get("PGPASSWORD"),
-    "host": os.environ.get("PGHOST", "localhost"),
-    "port": os.environ.get("PGPORT", "5432")
-}
+def heading(text):
+    print("\n" + "=" * 43)
+    print(text)
+    print("=" * 43)
 
 
-# Check required credentials
-required_vars = ["dbname", "user", "password"]
-
-missing = [
-    var for var in required_vars
-    if not conn_params.get(var)
-]
-
-if missing:
-    print(f"Missing credentials: {missing}")
-    exit()
-else:
-    print("All required credentials are present")
+def ask(label, required=True):
+    while True:
+        answer = input(f"{label}: ").strip()
+        if answer or not required:
+            return answer
+        print("This value cannot be empty.")
 
 
-# Step 4: Connect to PostgreSQL
-conn = None
-
-try:
-    conn = psycopg2.connect(**conn_params)
-    print("\nConnection successful!")
-
-except OperationalError as e:
-    print(f"Connection failed: {e}")
-    exit()
+def ask_card_id():
+    while True:
+        value = ask("Enter card ID")
+        if value.isdecimal() and int(value) > 0:
+            return int(value)
+        print("Card ID must be a positive integer.")
 
 
-try:
-
-    # ==========================================
-    # Step 5: Test the connection
-    # Slide 13
-    # ==========================================
-
-    with conn.cursor() as cursor:
-
-        cursor.execute("SELECT version();")
-
-        print(
-            f"\nPostgreSQL version: "
-            f"{cursor.fetchone()[0][:50]}..."
-        )
-
-        cursor.execute("""
-            SELECT current_database() AS db,
-                   current_user AS user,
-                   inet_server_addr() AS server;
-        """)
-
-        db_info = cursor.fetchone()
-
-        print(f"Database: {db_info[0]}")
-        print(f"User: {db_info[1]}")
-        print(f"Server: {db_info[2]}")
-
-        # Retrieve all tables
-        cursor.execute("""
-            SELECT table_name
-            FROM information_schema.tables
-            WHERE table_schema = 'public'
-            ORDER BY table_name;
-        """)
-
-        tables = cursor.fetchall()
-
-        print(f"\nTables: {len(tables)} found")
-
-        for table in tables:
-            print(table[0])
+def confirm(message):
+    return input(f"{message} (y/N): ").strip().lower() == "y"
 
 
-    # Step 6: SELECT with a cursor
+def call_db(conn, function, *args):
+    """Call a reusable function and show predictable errors without crashing."""
+    try:
+        return True, function(conn, *args)
+    except ValueError as error:
+        print(f"Error: {error}")
+    except psycopg2.IntegrityError as error:
+        conn.rollback()
+        code = error.pgcode
+        if code == "23505":
+            print("Error: That record already exists (duplicate key).")
+        elif code == "23503":
+            print("Error: This operation violates a foreign-key relationship. ")
+            print("Check that the referenced customer/airport/address exists, ")
+            print("or remove dependent records before deleting.")
+        elif code == "23514":
+            print("Error: A database CHECK constraint was violated.")
+        else:
+            print(f"Database constraint error: {error.diag.message_primary or str(error)}")
+    except psycopg2.Error as error:
+        conn.rollback()
+        print(f"Database error: {error.diag.message_primary or str(error)}")
+    return False, None
 
 
-    print("\n--- AIRPORT INFORMATION ---")
-
-    select_sql = """
-        SELECT iata_id, name, country, state
-        FROM Airport;
-    """
-
-    with conn.cursor() as cursor:
-
-        cursor.execute(select_sql)
-
-        airports = cursor.fetchall()
-
-        for row in airports:
-
-            print(
-                f"ID: {row[0]}, "
-                f"Airport: {row[1]}, "
-                f"Country: {row[2]}, "
-                f"State: {row[3]}"
-            )
+def show_addresses(conn, email):
+    ok, addresses = call_db(conn, list_payment_addresses, email)
+    if not ok:
+        return None
+    if not addresses:
+        print("No payment addresses saved.")
+        return []
+    print("\nSaved payment addresses:")
+    for i, address in enumerate(addresses, start=1):
+        print(f"  {i}. {address}")
+    return addresses
 
 
-    # ==========================================
-    # Step 7: Formatted flight report
-    # Slide 17
-    # ==========================================
-
-    print("\n--- FLIGHT PRICE REPORT ---")
-
-    select_sql = """
-        SELECT airline_code,
-               flight_number,
-               departure_airport,
-               destination_airport,
-               economy_price,
-               first_price
-        FROM Flight
-        ORDER BY economy_price DESC;
-    """
-
-    with conn.cursor() as cursor:
-
-        cursor.execute(select_sql)
-
-        print("-" * 85)
-
-        print(
-            f"{'Airline':<10} "
-            f"{'Flight':<10} "
-            f"{'Departure':<12} "
-            f"{'Destination':<15} "
-            f"{'Economy':>15} "
-            f"{'First':>15}"
-        )
-
-        print("-" * 85)
-
-        for row in cursor.fetchall():
-
-            airline_code, flight_number, departure, destination, economy, first = row
-
-            formatted_economy = "${:,.2f}".format(economy)
-
-            formatted_first = "${:,.2f}".format(first)
-
-            print(
-                f"{airline_code:<10} "
-                f"{flight_number:<10} "
-                f"{departure:<12} "
-                f"{destination:<15} "
-                f"{formatted_economy:>15} "
-                f"{formatted_first:>15}"
-            )
-
-        print("-" * 85)
+def choose_address(conn, email):
+    addresses = show_addresses(conn, email)
+    if not addresses:
+        return None
+    while True:
+        value = ask("Choose address number (0 to cancel)")
+        if value.isdecimal():
+            number = int(value)
+            if number == 0:
+                return None
+            if 1 <= number <= len(addresses):
+                return addresses[number - 1]
+        print("Please choose one of the displayed numbers.")
 
 
-    # ==========================================
-    # Step 8: Parameterized SELECT
-    # Slides 18-19
-    # ==========================================
+def show_cards(conn, email):
+    ok, cards = call_db(conn, list_credit_cards, email)
+    if not ok:
+        return None
+    if not cards:
+        print("No credit-card records saved.")
+        return []
+    print("\nSaved credit-card records:")
+    for card_id, payment_address in cards:
+        print(f"  ID {card_id}: payment address = {payment_address}")
+    return cards
 
-    print("\n--- FLIGHTS DEPARTING FROM ORD ---")
 
-    select_sql = """
-        SELECT airline_code,
-               flight_number,
-               departure_airport,
-               destination_airport,
-               flight_date
-        FROM Flight
-        WHERE departure_airport = %s;
-    """
+def select_card(conn, email):
+    cards = show_cards(conn, email)
+    if not cards:
+        return None
+    selected_id = ask_card_id()
+    if selected_id not in {card_id for card_id, _ in cards}:
+        print("This card ID is not associated with the selected customer.")
+        return None
+    return selected_id
 
-    with conn.cursor() as cursor:
 
-        cursor.execute(select_sql, ("ORD",))
+def account_menu(conn, email):
+    """Run account menu until user logs out. Return current email afterward."""
+    while True:
+        heading(f"ACCOUNT MENU — {email}")
+        print(" 1. View profile")
+        print(" 2. Change name")
+        print(" 3. Change email address")
+        print(" 4. Add/Change home airport")
+        print(" 5. View payment addresses")
+        print(" 6. Add payment address")
+        print(" 7. Edit payment address")
+        print(" 8. Delete payment address")
+        print(" 9. View credit cards")
+        print("10. Add credit-card record")
+        print("11. Change credit-card payment address")
+        print("12. Delete credit-card record")
+        print("13. Search, book, and manage flights")
+        print(" 0. Log out")
+        choice = ask("Choose an option")
 
-        flights = cursor.fetchall()
+        if choice == "0":
+            print("Account deselected.")
+            return
+        elif choice == "1":
+            print("\n" + "=" * 45)
+            print("              CUSTOMER PROFILE")
+            print("=" * 45)
 
-        if flights:
+            # 1. Customer information
+            ok, customer = call_db(conn, get_customer, email)
 
-            for row in flights:
+            if ok and customer:
+                email_address, name, home_airport = customer
 
-                print(
-                    f"Airline: {row[0]}, "
-                    f"Flight: {row[1]}, "
-                    f"From: {row[2]}, "
-                    f"To: {row[3]}, "
-                    f"Date: {row[4]}"
+                print("\n--- PERSONAL INFORMATION ---")
+                print(f"Name: {name}")
+                print(f"Email Address: {email_address}")
+                print(f"Home Airport: {home_airport.strip() if home_airport else 'Not Set'}")
+
+                # 2. Saved payment addresses
+                ok_addresses, addresses = call_db(
+                    conn, list_payment_addresses, email
                 )
 
-        else:
-            print("No flights found.")
+                print("\n--- PAYMENT ADDRESSES ---")
 
+                if ok_addresses:
+                    if addresses:
+                        for i, address in enumerate(addresses, 1):
+                            print(f"{i}. {address}")
+                    else:
+                        print("No payment addresses saved.")
+                else:
+                    print("Unable to retrieve payment addresses.")
 
-    # ==========================================
-    # Step 9: Parameterized SELECT with user input
-    # Slide 20
-    # ==========================================
-
-    print("\n--- SEARCH FOR FLIGHTS ---")
-
-    departure = input(
-        "Enter departure airport: "
-    ).strip().upper()
-
-    destination = input(
-        "Enter destination airport: "
-    ).strip().upper()
-
-    select_sql = """
-        SELECT airline_code,
-               flight_number,
-               departure_airport,
-               destination_airport,
-               flight_date,
-               economy_price,
-               first_price
-        FROM Flight
-        WHERE departure_airport = %s
-          AND destination_airport = %s;
-    """
-
-    with conn.cursor() as cursor:
-
-        cursor.execute(
-            select_sql,
-            (departure, destination)
-        )
-
-        flights = cursor.fetchall()
-
-        if flights:
-
-            for row in flights:
-
-                print(
-                    f"Airline: {row[0]}, "
-                    f"Flight: {row[1]}, "
-                    f"From: {row[2]}, "
-                    f"To: {row[3]}, "
-                    f"Date: {row[4]}, "
-                    f"Economy: ${row[5]}, "
-                    f"First: ${row[6]}"
+                # 3. Saved credit cards
+                ok_cards, cards = call_db(
+                    conn, list_credit_cards, email
                 )
 
+                print("\n--- SAVED CREDIT CARDS ---")
+
+                if ok_cards:
+                    if cards:
+                        for card_id, payment_address in cards:
+                            print(f"Card ID: {card_id}")
+                            print(f"Payment Address: {payment_address}")
+                            print("-" * 30)
+                    else:
+                        print("No credit cards saved.")
+                else:
+                    print("Unable to retrieve credit cards.")
+
+            elif ok:
+                print("\nCustomer not found.")
+            else:
+                print("\nUnable to retrieve customer profile.")
+
+            print("\n" + "=" * 45)
+            input("Press Enter to return to Account Menu...")
+
+        elif choice == "2":
+            name = ask("New name")
+            ok, _ = call_db(conn, update_customer_name, email, name)
+            if ok:
+                print("Name updated.")
+                input("\nPress Enter to return to the Account Menu...")
+        elif choice == "3":
+            new_email = ask("New email address")
+            if confirm(f"Change email from {email} to {new_email}?"):
+                ok, updated = call_db(conn, update_customer_email, email, new_email)
+                if ok:
+                    email = updated  # Update active account identity after PK change.
+                    print(f"Email updated to {email}.")
+        elif choice == "4":
+            airport = ask("New three-letter IATA code (blank to clear)", required=False)
+            ok, _ = call_db(conn, update_customer_home_airport, email, airport or None)
+            if ok:
+                print("Home airport updated.")
+        elif choice == "5":
+            show_addresses(conn, email)
+            input("\nPress Enter to return to the Account Menu...")
+        elif choice == "6":
+            address = ask("Payment address")
+            ok, _ = call_db(conn, add_payment_address, email, address)
+            if ok:
+                print("Payment address added.")
+        elif choice == "7":
+            old_address = choose_address(conn, email)
+            if old_address is not None:
+                new_address = ask("New payment address")
+                ok, _ = call_db(conn, update_payment_address, email, old_address, new_address)
+                if ok:
+                    print("Address updated (linked cards updated, too).")
+        elif choice == "8":
+            address = choose_address(conn, email)
+            if address is not None and confirm(f"Delete '{address}'?"):
+                ok, _ = call_db(conn, delete_payment_address, email, address)
+                if ok:
+                    print("Address deleted.")
+        elif choice == "9":
+            show_cards(conn, email)
+            input("\nPress Enter to return to the Account Menu...")
+        elif choice == "10":
+            address = choose_address(conn, email)
+            if address is not None:
+                ok, card_id = call_db(conn, add_credit_card, email, address)
+                if ok:
+                    print(f"Credit-card record created, ID: {card_id}.")
+                    print("Note: The current schema stores no actual card number/expiry.")
+        elif choice == "11":
+            card_id = select_card(conn, email)
+            if card_id is not None:
+                address = choose_address(conn, email)
+                if address is not None:
+                    ok, _ = call_db(conn, update_credit_card_address, email, card_id, address)
+                    if ok:
+                        print("Credit-card payment address updated.")
+        elif choice == "12":
+            card_id = select_card(conn, email)
+            if card_id is not None and confirm(f"Delete card record {card_id}?"):
+                ok, _ = call_db(conn, delete_credit_card, email, card_id)
+                if ok:
+                    print("Credit-card record deleted.")
+        elif choice == "13":
+             flight_menu(conn, email)
         else:
-            print("No flights found.")
+            print("Invalid option. Try again.")
 
 
-    # ==========================================
-    # Step 10: Display flights with PrettyTable
-    # Slide 21
-    # ==========================================
+def main_menu(conn):
+    while True:
+        heading("MAIN MENU — CS425 AIRLINE BOOKING")
+        print("1. Create account")
+        print("2. Select existing account")
+        print("0. Exit")
+        choice = ask("Choose an option")
 
-    print("\n--- ALL FLIGHTS ---")
-
-    with conn.cursor() as cursor:
-
-        cursor.execute("""
-            SELECT airline_code,
-                   flight_number,
-                   departure_airport,
-                   destination_airport,
-                   flight_date,
-                   economy_price,
-                   first_price
-            FROM Flight
-            ORDER BY flight_date;
-        """)
-
-        flights = cursor.fetchall()
-
-        table = PrettyTable()
-
-        table.field_names = [
-            "Airline",
-            "Flight Number",
-            "Departure",
-            "Destination",
-            "Flight Date",
-            "Economy Price",
-            "First Price"
-        ]
-
-        for row in flights:
-
-            table.add_row(row)
-
-        print(table)
+        if choice == "0":
+            print("Goodbye!")
+            return
+        elif choice == "1":
+            email = ask("Email address")
+            name = ask("Name")
+            ok, registered_email = call_db(conn, register_customer, email, name)
+            if ok:
+                print("Customer registered successfully.")
+                account_menu(conn, registered_email)
+        elif choice == "2":
+            email = ask("Existing customer email")
+            ok, customer = call_db(conn, get_customer, email)
+            if ok and customer:
+                account_menu(conn, customer[0])
+            elif ok:
+                print("No customer found with that email address.")
+        else:
+            print("Invalid option. Try again.")
 
 
-    # ==========================================
-    # Step 11: Display customers with PrettyTable
-    # ==========================================
-
-    print("\n--- ALL CUSTOMERS ---")
-
-    with conn.cursor() as cursor:
-
-        cursor.execute("""
-            SELECT email_address,
-                   name,
-                   home_airport
-            FROM Customer;
-        """)
-
-        customers = cursor.fetchall()
-
-        table = PrettyTable()
-
-        table.field_names = [
-            "Email Address",
-            "Customer Name",
-            "Home Airport"
-        ]
-
-        for row in customers:
-
-            table.add_row(row)
-
-        print(table)
+def connect():
+    load_dotenv()
+    parameters = {
+        "dbname": os.getenv("PGDATABASE"),
+        "user": os.getenv("PGUSER"),
+        "password": os.getenv("PGPASSWORD"),
+        "host": os.getenv("PGHOST", "localhost"),
+        "port": os.getenv("PGPORT", "5432"),
+    }
+    if os.getenv("PGSSLMODE"):
+        parameters["sslmode"] = os.environ["PGSSLMODE"]
+    missing = [k for k in ("dbname", "user", "password") if not parameters[k]]
+    if missing:
+        raise ValueError("Missing .env values for: " + ", ".join(missing))
+    return psycopg2.connect(**parameters)
 
 
-    # ==========================================
-    # Step 12: Display airlines with PrettyTable
-    # ==========================================
-
-    print("\n--- ALL AIRLINES ---")
-
-    with conn.cursor() as cursor:
-
-        cursor.execute("""
-            SELECT airline_code,
-                   name,
-                   country_origin
-            FROM Airline;
-        """)
-
-        airlines = cursor.fetchall()
-
-        table = PrettyTable()
-
-        table.field_names = [
-            "Airline Code",
-            "Airline Name",
-            "Country of Origin"
-        ]
-
-        for row in airlines:
-
-            table.add_row(row)
-
-        print(table)
-
-
-# Handle database errors
-except Exception as e:
-
-    print("An error occurred:", e)
-
-    conn.rollback()
-
-
-# Close the database connection
-finally:
-
-    if conn is not None and not conn.closed:
-
+def main():
+    try:
+        conn = connect()
+    except (ValueError, psycopg2.OperationalError) as error:
+        print(f"Could not connect to PostgreSQL: {error}")
+        return 1
+    try:
+        main_menu(conn)
+    except (EOFError, KeyboardInterrupt):
+        print("\nExiting menu.")
+    finally:
         conn.close()
+        print("Database connection closed.")
+    return 0
 
-        print("\nConnection closed.")
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+"""
+TEST CASES
+
+Direct Flight (Non-stop flight from ORD to JFK on December 15)
+ORD--> JFK, 2026-12-15, n, 0, enter,enter,price
+
+Conecting Flight(flight with possible connections within 12 hours)
+ORD-->JFK, 2026-12-15,n,2,12,enter,duration
+
+Round Trip Flight
+ORD-->MIA, 2026-12-15, y, 2026-12-20, 2, enter, enter, price
+
+
+
+
+"""
